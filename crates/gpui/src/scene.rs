@@ -1049,6 +1049,23 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    #[cfg(target_os = "windows")]
+    pub texture: SharedTexture,
+}
+
+/// A Direct3D 11 texture another device renders into, shared with the window's renderer by an
+/// NT handle (`IDXGIResource1::CreateSharedHandle`). Both devices must be on the same adapter.
+/// The pixels are drawn as they are: BGRA or RGBA, already in the window's colour space.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedTexture {
+    /// Unique per texture: the renderer opens the handle once per id and keeps the texture
+    /// for as long as frames show it.
+    pub id: u64,
+    /// The NT `HANDLE`, valid at least until the first frame showing it was drawn.
+    pub handle: isize,
+    /// The texture's size.
+    pub size: Size<crate::DevicePixels>,
 }
 
 impl From<PaintSurface> for Primitive {

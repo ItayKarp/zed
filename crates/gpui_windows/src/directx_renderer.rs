@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HANDLE, HWND},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -27,6 +27,8 @@ use gpui::*;
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// How many textures shared from other devices stay open after they were last drawn.
+const MAX_SHARED_TEXTURES: usize = 8;
 
 pub(crate) struct FontInfo {
     pub gamma_ratios: [f32; 4],
@@ -44,6 +46,9 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    /// Textures shared from other devices, by their id: the ones drawn most recently, newest
+    /// last. A video renders into a few in turn, so they stay open between frames.
+    shared_textures: Vec<(u64, ID3D11ShaderResourceView)>,
 
     width: u32,
     height: u32,
@@ -191,6 +196,7 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            shared_textures: Vec::new(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -291,6 +297,7 @@ impl DirectXRenderer {
             }
 
             self.resources.take();
+            self.shared_textures.clear();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
                 devices.device_context.ClearState();
@@ -380,7 +387,6 @@ impl DirectXRenderer {
             depth_scale,
         )?;
         self.upload_scene_buffers(scene)?;
-
         let annotation = self
             .devices
             .as_ref()
@@ -437,7 +443,9 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(scene.polychrome_sprites.len(), &scene.surfaces, range)
+                }
             }
             .with_context(|| {
                 format!(
@@ -687,7 +695,15 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.polychrome_sprites.is_empty() {
+        if !scene.surfaces.is_empty() {
+            let mut sprites = scene.polychrome_sprites.clone();
+            sprites.extend(scene.surfaces.iter().map(surface_sprite));
+            self.pipelines.poly_sprites.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
+        } else if !scene.polychrome_sprites.is_empty() {
             self.pipelines.poly_sprites.update_buffer(
                 &devices.device,
                 &devices.device_context,
@@ -840,11 +856,63 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    /// Draws each surface in `range` with the sprite [`Self::upload_scene_buffers`] wrote for
+    /// it at `first_sprite` plus its index, sampling the texture shared with this device.
+    fn draw_surfaces(
+        &mut self,
+        first_sprite: usize,
+        surfaces: &[PaintSurface],
+        range: Range<usize>,
+    ) -> Result<()> {
+        for index in range {
+            // A texture that can't be opened (its owner closed it, or it lives on another
+            // adapter) leaves its place empty instead of failing the whole frame.
+            let Some(view) = self.shared_texture_view(&surfaces[index].texture).log_err() else {
+                continue;
+            };
+            let devices = self.devices.as_ref().context("devices missing")?;
+            self.pipelines.poly_sprites.draw_range_with_texture(
+                &devices.device_context,
+                &[Some(view)],
+                self.globals
+                    .batch_params_buffer
+                    .as_ref()
+                    .context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                (first_sprite + index) as u32,
+                1,
+            )?;
         }
         Ok(())
+    }
+
+    /// The view of `texture` on this device, opening its handle the first time it is drawn.
+    fn shared_texture_view(&mut self, texture: &SharedTexture) -> Result<ID3D11ShaderResourceView> {
+        if let Some(index) = self
+            .shared_textures
+            .iter()
+            .position(|(id, _)| *id == texture.id)
+        {
+            let entry = self.shared_textures.remove(index);
+            let view = entry.1.clone();
+            self.shared_textures.push(entry);
+            return Ok(view);
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let device: ID3D11Device1 = devices.device.cast().context("Direct3D 11.1 is needed")?;
+        let view = unsafe {
+            let shared: ID3D11Texture2D = device
+                .OpenSharedResource1(HANDLE(texture.handle as _))
+                .context("Opening a shared texture")?;
+            let mut view = None;
+            device.CreateShaderResourceView(&shared, None, Some(&mut view))?;
+            view.context("no view of the shared texture")?
+        };
+        self.shared_textures.push((texture.id, view.clone()));
+        if self.shared_textures.len() > MAX_SHARED_TEXTURES {
+            self.shared_textures.remove(0);
+        }
+        Ok(view)
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
@@ -894,6 +962,31 @@ impl DirectXRenderer {
 
     pub(crate) fn mark_drawable(&mut self) {
         self.skip_draws = false;
+    }
+}
+
+/// The sprite that draws `surface`: its whole texture over its bounds.
+fn surface_sprite(surface: &PaintSurface) -> PolychromeSprite {
+    PolychromeSprite {
+        order: surface.order,
+        pad: 0,
+        tile: AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: AtlasTextureKind::Polychrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size: surface.texture.size,
+            },
+        },
+        grayscale: false.into(),
+        opacity: 1.0,
+        bounds: surface.bounds,
+        content_mask: surface.content_mask.clone(),
+        corner_radii: Corners::default(),
     }
 }
 
